@@ -1,0 +1,331 @@
+diff --git a/node_modules/@react-native-firebase/firestore/android/src/reactnative/java/io/invertase/firebase/firestore/ReactNativeFirebaseFirestoreSerialize.java b/node_modules/@react-native-firebase/firestore/android/src/reactnative/java/io/invertase/firebase/firestore/ReactNativeFirebaseFirestoreSerialize.java
+index c036e0a..e0d5531 100644
+--- a/node_modules/@react-native-firebase/firestore/android/src/reactnative/java/io/invertase/firebase/firestore/ReactNativeFirebaseFirestoreSerialize.java
++++ b/node_modules/@react-native-firebase/firestore/android/src/reactnative/java/io/invertase/firebase/firestore/ReactNativeFirebaseFirestoreSerialize.java
+@@ -89,6 +89,8 @@ public class ReactNativeFirebaseFirestoreSerialize {
+   private static final String KEY_DOCUMENTS = "documents";
+   private static final String KEY_DOC_CHANGE_TYPE = "type";
+   private static final String KEY_DOC_CHANGE_DOCUMENT = "doc";
++  // Index in "documents" of an added or modified document; sent instead of KEY_DOC_CHANGE_DOCUMENT.
++  private static final String KEY_DOC_CHANGE_DOCUMENT_INDEX = "di";
+   private static final String KEY_DOC_CHANGE_NEW_INDEX = "ni";
+   private static final String KEY_DOC_CHANGE_OLD_INDEX = "oi";
+ 
+@@ -179,6 +181,18 @@ public class ReactNativeFirebaseFirestoreSerialize {
+     WritableArray metadata = Arguments.createArray();
+     WritableArray documents = Arguments.createArray();
+ 
++    SnapshotMetadata snapshotMetadata = querySnapshot.getMetadata();
++    List<DocumentSnapshot> documentSnapshots = querySnapshot.getDocuments();
++
++    // set documents. Each is serialized once; changes name added and modified ones by index.
++    Map<String, Integer> documentIndexByPath = new HashMap<>(documentSnapshots.size());
++    int documentIndex = 0;
++    for (DocumentSnapshot documentSnapshot : documentSnapshots) {
++      documentIndexByPath.put(documentSnapshot.getReference().getPath(), documentIndex++);
++      documents.pushMap(snapshotToWritableMap(appName, databaseId, documentSnapshot));
++    }
++    writableMap.putArray(KEY_DOCUMENTS, documents);
++
+     List<DocumentChange> documentChangesList = querySnapshot.getDocumentChanges();
+ 
+     if (metadataChanges == null || metadataChanges == MetadataChanges.EXCLUDE) {
+@@ -187,7 +201,8 @@ public class ReactNativeFirebaseFirestoreSerialize {
+       writableMap.putBoolean("excludesMetadataChanges", true);
+       writableMap.putArray(
+           KEY_CHANGES,
+-          documentChangesToWritableArray(appName, databaseId, documentChangesList, null));
++          documentChangesToWritableArray(
++              appName, databaseId, documentChangesList, null, documentIndexByPath));
+     } else {
+       // If listening to metadata changes, get the changes list with document changes array.
+       // To indicate whether a document change was because of metadata change, we check whether
+@@ -198,18 +213,13 @@ public class ReactNativeFirebaseFirestoreSerialize {
+       writableMap.putArray(
+           KEY_CHANGES,
+           documentChangesToWritableArray(
+-              appName, databaseId, documentMetadataChangesList, documentChangesList));
++              appName,
++              databaseId,
++              documentMetadataChangesList,
++              documentChangesList,
++              documentIndexByPath));
+     }
+ 
+-    SnapshotMetadata snapshotMetadata = querySnapshot.getMetadata();
+-    List<DocumentSnapshot> documentSnapshots = querySnapshot.getDocuments();
+-
+-    // set documents
+-    for (DocumentSnapshot documentSnapshot : documentSnapshots) {
+-      documents.pushMap(snapshotToWritableMap(appName, databaseId, documentSnapshot));
+-    }
+-    writableMap.putArray(KEY_DOCUMENTS, documents);
+-
+     // set metadata
+     // build metadata array: 0 = fromCache, 1 = hasPendingWrites
+     metadata.pushBoolean(snapshotMetadata.isFromCache());
+@@ -229,7 +239,8 @@ public class ReactNativeFirebaseFirestoreSerialize {
+       String appName,
+       String databaseId,
+       List<DocumentChange> documentChanges,
+-      @Nullable List<DocumentChange> comparableDocumentChanges) {
++      @Nullable List<DocumentChange> comparableDocumentChanges,
++      Map<String, Integer> documentIndexByPath) {
+     WritableArray documentChangesWritable = Arguments.createArray();
+ 
+     boolean checkIfMetadataChange = comparableDocumentChanges != null;
+@@ -252,7 +263,8 @@ public class ReactNativeFirebaseFirestoreSerialize {
+       }
+ 
+       documentChangesWritable.pushMap(
+-          documentChangeToWritableMap(appName, databaseId, documentChange, isMetadataChange));
++          documentChangeToWritableMap(
++              appName, databaseId, documentChange, isMetadataChange, documentIndexByPath));
+     }
+ 
+     return documentChangesWritable;
+@@ -265,7 +277,11 @@ public class ReactNativeFirebaseFirestoreSerialize {
+    * @return WritableMap
+    */
+   private static WritableMap documentChangeToWritableMap(
+-      String appName, String databaseId, DocumentChange documentChange, boolean isMetadataChange) {
++      String appName,
++      String databaseId,
++      DocumentChange documentChange,
++      boolean isMetadataChange,
++      Map<String, Integer> documentIndexByPath) {
+     WritableMap documentChangeMap = Arguments.createMap();
+     documentChangeMap.putBoolean("isMetadataChange", isMetadataChange);
+ 
+@@ -281,9 +297,19 @@ public class ReactNativeFirebaseFirestoreSerialize {
+         break;
+     }
+ 
+-    documentChangeMap.putMap(
+-        KEY_DOC_CHANGE_DOCUMENT,
+-        snapshotToWritableMap(appName, databaseId, documentChange.getDocument()));
++    // An added or modified document is in this snapshot's "documents", so send its index there.
++    // A removed document is not, so send it in full.
++    DocumentSnapshot changedDocument = documentChange.getDocument();
++    Integer documentIndex =
++        documentChange.getType() == DocumentChange.Type.REMOVED
++            ? null
++            : documentIndexByPath.get(changedDocument.getReference().getPath());
++    if (documentIndex != null) {
++      documentChangeMap.putInt(KEY_DOC_CHANGE_DOCUMENT_INDEX, documentIndex);
++    } else {
++      documentChangeMap.putMap(
++          KEY_DOC_CHANGE_DOCUMENT, snapshotToWritableMap(appName, databaseId, changedDocument));
++    }
+ 
+     documentChangeMap.putInt(KEY_DOC_CHANGE_NEW_INDEX, documentChange.getNewIndex());
+     documentChangeMap.putInt(KEY_DOC_CHANGE_OLD_INDEX, documentChange.getOldIndex());
+diff --git a/node_modules/@react-native-firebase/firestore/dist/module/FirestoreQuerySnapshot.js b/node_modules/@react-native-firebase/firestore/dist/module/FirestoreQuerySnapshot.js
+index db0c006..c1433a3 100644
+--- a/node_modules/@react-native-firebase/firestore/dist/module/FirestoreQuerySnapshot.js
++++ b/node_modules/@react-native-firebase/firestore/dist/module/FirestoreQuerySnapshot.js
+@@ -21,12 +21,22 @@ import { isBoolean, isFunction, isObject, isUndefined } from '@react-native-fire
+ import DocumentChange from "./FirestoreDocumentChange.js";
+ import DocumentSnapshot from "./FirestoreDocumentSnapshot.js";
+ import SnapshotMetadata from "./FirestoreSnapshotMetadata.js";
++// A change that names its document by index (`di`) gets that document from the snapshot's `documents`.
++function changeNativeData(change, documents) {
++  if (change.di !== undefined && change.doc === undefined) {
++    return {
++      ...change,
++      doc: documents[change.di]
++    };
++  }
++  return change;
++}
+ export default class QuerySnapshot {
+   constructor(firestore, query, nativeData, converter) {
+     this._query = query;
+     this._source = nativeData.source;
+     this._excludesMetadataChanges = nativeData.excludesMetadataChanges;
+-    this._changes = nativeData.changes.map(c => new DocumentChange(firestore, c, converter));
++    this._changes = nativeData.changes.map(c => new DocumentChange(firestore, changeNativeData(c, nativeData.documents), converter));
+     this._docs = nativeData.documents.map(doc => new DocumentSnapshot(firestore, doc, converter));
+     this._metadata = new SnapshotMetadata(nativeData.metadata ?? [false, false]);
+   }
+diff --git a/node_modules/@react-native-firebase/firestore/ios/RNFBFirestore/RNFBFirestoreSerialize.m b/node_modules/@react-native-firebase/firestore/ios/RNFBFirestore/RNFBFirestoreSerialize.m
+index 86c801a..ca043dd 100644
+--- a/node_modules/@react-native-firebase/firestore/ios/RNFBFirestore/RNFBFirestoreSerialize.m
++++ b/node_modules/@react-native-firebase/firestore/ios/RNFBFirestore/RNFBFirestoreSerialize.m
+@@ -39,6 +39,8 @@ static NSString *const KEY_METADATA = @"metadata";
+ static NSString *const KEY_DOCUMENTS = @"documents";
+ static NSString *const KEY_DOC_CHANGE_TYPE = @"type";
+ static NSString *const KEY_DOC_CHANGE_DOCUMENT = @"doc";
++// Index in "documents" of an added or modified document; sent instead of KEY_DOC_CHANGE_DOCUMENT.
++static NSString *const KEY_DOC_CHANGE_DOCUMENT_INDEX = @"di";
+ static NSString *const KEY_DOC_CHANGE_NEW_INDEX = @"ni";
+ static NSString *const KEY_DOC_CHANGE_OLD_INDEX = @"oi";
+ 
+@@ -86,6 +88,25 @@ enum TYPE_MAP {
+ 
+   FIRSnapshotMetadata *snapshotMetadata = snapshot.metadata;
+   NSArray *documentSnapshots = snapshot.documents;
++  NSString *firestoreKey = [RNFBFirestoreCommon createFirestoreKeyWithAppName:appName
++                                                                   databaseId:databaseId];
++
++  // set documents. Each is serialized once; changes name added and modified ones by index.
++  NSMutableArray *documents = [[NSMutableArray alloc] initWithCapacity:documentSnapshots.count];
++  NSMutableDictionary<NSString *, NSNumber *> *documentIndexByPath =
++      [[NSMutableDictionary alloc] initWithCapacity:documentSnapshots.count];
++  NSUInteger documentIndex = 0;
++  for (FIRDocumentSnapshot *documentSnapshot in documentSnapshots) {
++    NSString *path = documentSnapshot.reference.path;
++    if (path != nil) {
++      documentIndexByPath[path] = @(documentIndex);
++    }
++    documentIndex++;
++    [documents addObject:[self documentSnapshotToDictionary:documentSnapshot
++                                               firestoreKey:firestoreKey]];
++  }
++  snapshotMap[KEY_DOCUMENTS] = documents;
++
+   NSArray *documentChangesList = snapshot.documentChanges;
+ 
+   if (includeMetadataChanges == false) {
+@@ -95,8 +116,8 @@ enum TYPE_MAP {
+     for (FIRDocumentChange *documentChange in documentChangesList) {
+       [changes addObject:[self documentChangeToDictionary:documentChange
+                                          isMetadataChange:false
+-                                                  appName:appName
+-                                               databaseId:databaseId]];
++                                             firestoreKey:firestoreKey
++                                      documentIndexByPath:documentIndexByPath]];
+     }
+   } else {
+     // If listening to metadata changes, get the changes list with document changes array.
+@@ -131,21 +152,12 @@ enum TYPE_MAP {
+ 
+       [changes addObject:[self documentChangeToDictionary:documentMetadataChange
+                                          isMetadataChange:isMetadataChange
+-                                                  appName:appName
+-                                               databaseId:databaseId]];
++                                             firestoreKey:firestoreKey
++                                      documentIndexByPath:documentIndexByPath]];
+     }
+   }
+ 
+   snapshotMap[KEY_CHANGES] = changes;
+-  NSString *firestoreKey = [RNFBFirestoreCommon createFirestoreKeyWithAppName:appName
+-                                                                   databaseId:databaseId];
+-  // set documents
+-  NSMutableArray *documents = [[NSMutableArray alloc] init];
+-  for (FIRDocumentSnapshot *documentSnapshot in documentSnapshots) {
+-    [documents addObject:[self documentSnapshotToDictionary:documentSnapshot
+-                                               firestoreKey:firestoreKey]];
+-  }
+-  snapshotMap[KEY_DOCUMENTS] = documents;
+ 
+   // set metadata
+   // build metadata array: 0 = fromCache, 1 = hasPendingWrites
+@@ -160,6 +172,19 @@ enum TYPE_MAP {
+                             isMetadataChange:(BOOL)isMetadataChange
+                                      appName:(NSString *)appName
+                                   databaseId:(NSString *)databaseId {
++  NSString *firestoreKey = [RNFBFirestoreCommon createFirestoreKeyWithAppName:appName
++                                                                   databaseId:databaseId];
++  return [self documentChangeToDictionary:documentChange
++                         isMetadataChange:isMetadataChange
++                             firestoreKey:firestoreKey
++                      documentIndexByPath:nil];
++}
++
+++ (NSDictionary *)documentChangeToDictionary:(FIRDocumentChange *)documentChange
++                            isMetadataChange:(BOOL)isMetadataChange
++                                firestoreKey:(NSString *)firestoreKey
++                         documentIndexByPath:
++                             (NSDictionary<NSString *, NSNumber *> *)documentIndexByPath {
+   NSMutableDictionary *changeMap = [[NSMutableDictionary alloc] init];
+   changeMap[@"isMetadataChange"] = @(isMetadataChange);
+ 
+@@ -170,10 +195,23 @@ enum TYPE_MAP {
+   } else {
+     changeMap[KEY_DOC_CHANGE_TYPE] = CHANGE_REMOVED;
+   }
+-  NSString *firestoreKey = [RNFBFirestoreCommon createFirestoreKeyWithAppName:appName
+-                                                                   databaseId:databaseId];
+-  changeMap[KEY_DOC_CHANGE_DOCUMENT] = [self documentSnapshotToDictionary:documentChange.document
+-                                                             firestoreKey:firestoreKey];
++
++  // An added or modified document is in this snapshot's "documents", so send its index there.
++  // A removed document is not, so send it in full.
++  FIRDocumentSnapshot *changedDocument = documentChange.document;
++  NSNumber *documentIndex = nil;
++  if (documentChange.type != FIRDocumentChangeTypeRemoved && documentIndexByPath != nil) {
++    NSString *path = changedDocument.reference.path;
++    if (path != nil) {
++      documentIndex = documentIndexByPath[path];
++    }
++  }
++  if (documentIndex != nil) {
++    changeMap[KEY_DOC_CHANGE_DOCUMENT_INDEX] = documentIndex;
++  } else {
++    changeMap[KEY_DOC_CHANGE_DOCUMENT] = [self documentSnapshotToDictionary:changedDocument
++                                                               firestoreKey:firestoreKey];
++  }
+ 
+   // Note the Firestore C++ SDK here returns a maxed UInt that is != NSUIntegerMax, so we make one
+   // ourselves so we can convert to -1 for JS land
+diff --git a/node_modules/@react-native-firebase/firestore/lib/FirestoreQuerySnapshot.ts b/node_modules/@react-native-firebase/firestore/lib/FirestoreQuerySnapshot.ts
+index d5ba7bf..3cd177e 100644
+--- a/node_modules/@react-native-firebase/firestore/lib/FirestoreQuerySnapshot.ts
++++ b/node_modules/@react-native-firebase/firestore/lib/FirestoreQuerySnapshot.ts
+@@ -21,7 +21,7 @@ import {
+   isObject,
+   isUndefined,
+ } from '@react-native-firebase/app/dist/module/common';
+-import DocumentChange from './FirestoreDocumentChange';
++import DocumentChange, { type DocumentChangeNativeData } from './FirestoreDocumentChange';
+ import DocumentSnapshot from './FirestoreDocumentSnapshot';
+ import SnapshotMetadata from './FirestoreSnapshotMetadata';
+ 
+@@ -34,7 +34,8 @@ export interface QuerySnapshotNativeData {
+   excludesMetadataChanges?: boolean;
+   changes: Array<{
+     type: string;
+-    doc: {
++    // Absent when `di` is set.
++    doc?: {
+       path: string;
+       data?: unknown;
+       dataEstimate?: unknown;
+@@ -43,6 +44,8 @@ export interface QuerySnapshotNativeData {
+       metadata?: [boolean, boolean];
+       exists?: boolean;
+     };
++    // Index in `documents` of an added or modified document, sent there once instead of in `doc`.
++    di?: number;
+     ni: number;
+     oi: number;
+     isMetadataChange?: boolean;
+@@ -59,6 +62,17 @@ export interface QuerySnapshotNativeData {
+   metadata: [boolean, boolean];
+ }
+ 
++// A change that names its document by index (`di`) gets that document from the snapshot's `documents`.
++function changeNativeData(
++  change: QuerySnapshotNativeData['changes'][0],
++  documents: QuerySnapshotNativeData['documents'],
++): DocumentChangeNativeData {
++  if (change.di !== undefined && change.doc === undefined) {
++    return { ...change, doc: documents[change.di] as DocumentChangeNativeData['doc'] };
++  }
++  return change as DocumentChangeNativeData;
++}
++
+ export default class QuerySnapshot<
+   AppModelType = DocumentData,
+   DbModelType extends DocumentData = DocumentData,
+@@ -83,7 +97,7 @@ export default class QuerySnapshot<
+       (c: QuerySnapshotNativeData['changes'][0]) =>
+         new DocumentChange(
+           firestore,
+-          c,
++          changeNativeData(c, nativeData.documents),
+           converter as unknown as FirestoreDataConverter<DocumentData, DocumentData> | null,
+         ),
+     );
